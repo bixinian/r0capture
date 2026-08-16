@@ -12,44 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Decrypts and logs a process's SSL traffic.
-Hooks the functions SSL_read() and SSL_write() in a given process and logs the
-decrypted data to the console and/or to PCAP and HAR files.
-  Typical usage example:
-  ssl_log("wget", pcap="log.pcap", har="log.har", verbose=True)
-Dependencies:
-  frida (https://www.frida.re/):
-    sudo pip install frida
-  hexdump (https://bitbucket.org/techtonik/hexdump/) if using verbose output:
-    sudo pip install hexdump
-  hpack for HTTP/2 HAR decoding:
-    pip install hpack
+"""r0capture HAR 版：采集并重组 Android 应用的加密流量。
+
+脚本通过 Frida Hook SSL_read/SSL_write、Java Socket 和相关元数据，
+将解密后的应用层数据输出到控制台、PCAP 或 HAR 1.2 文件。
+HTTP/2 的 HAR 解码需要 hpack；详细模式使用仓库内的 myhexdump.py。
+
+本文件是 r0capture 的个人二次开发版本，保留上游许可证和版权声明。
 """
 
 __author__ = "geffner@google.com (Jason Geffner)"
 __version__ = "2.1.8-har"
+__upstream__ = "https://github.com/r0ysue/r0capture"
 
-"""
-# r0capture
-
-ID: r0ysue
-
-安卓应用层抓包通杀脚本
-
-https://github.com/r0ysue/r0capture
-
-## 简介
-
-- 仅限安卓平台，测试安卓7、8、9、10 可用 ；
-- 无视所有证书校验或绑定，无视任何证书；
-- 通杀TCP/IP四层模型中的应用层中的全部协议；
-- 通杀协议包括：Http,WebSocket,Ftp,Xmpp,Imap,Smtp,Protobuf等等、以及它们的SSL版本；
-- 通杀所有应用层框架，包括HttpUrlConnection、Okhttp1/3/4、Retrofit/Volley等等；
-"""
-
-# Windows版本需要安装库：
-# pip install 'win_inet_pton'
-# pip install hexdump
+# Windows 用户可按需安装以下依赖：
+# pip install win_inet_pton
+# HTTP/2 HAR 解码：pip install hpack
 import argparse
 import base64
 import copy
@@ -86,12 +64,12 @@ try:
     if os.name == 'nt':
         import win_inet_pton
 except ImportError:
-    # win_inet_pton import error
+    # 未安装 win_inet_pton 时继续使用标准库
     pass
 
 hexdump = None
 try:
-    import myhexdump as hexdump # pylint: disable=g-import-not-at-top
+    import myhexdump as hexdump  # pylint: disable=g-import-not-at-top
 except ImportError:
     pass
 try:
@@ -144,8 +122,7 @@ def show_banner():
         pass
 
 
-# ssl_session[<SSL_SESSION id>] = (<bytes sent by client>,
-#                                  <bytes sent by server>)
+# ssl_sessions[<SSL_SESSION id>] =（客户端发送字节数，服务端发送字节数）
 ssl_sessions = {}
 
 HTTP2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -153,11 +130,10 @@ TRAFFIC_FUNCTIONS = {"SSL_read", "SSL_write", "HTTP_recv", "HTTP_send"}
 
 
 def _iter_capture_records(payload, data, received_at=None):
-    """Yield (timestamp, metadata, bytes) for old and batched Frida messages.
+    """解析旧格式和批量格式的 Frida 消息，产出（时间戳、元数据、字节数据）。
 
-    Batched messages are deliberately validated record-by-record. A malformed
-    offset from one hook event must not discard the other events in the same
-    transport packet or terminate the capture worker.
+    批量消息按记录逐条校验。单个 Hook 事件的错误偏移不能丢弃同一传输包中的
+    其他记录，也不能终止抓包工作线程。
     """
     received_at = time.time() if received_at is None else received_at
     packed = bytes(data or b"")
@@ -192,7 +168,7 @@ def _iter_capture_records(payload, data, received_at=None):
 
 
 def _ipv4(value):
-    """Converts the integer address emitted by script.js to dotted IPv4."""
+    """将 Frida 脚本输出的整数地址转换为点分十进制 IPv4。"""
     try:
         return socket.inet_ntop(socket.AF_INET, struct.pack(">I", int(value) & 0xFFFFFFFF))
     except (OSError, struct.error, TypeError, ValueError):
@@ -200,10 +176,9 @@ def _ipv4(value):
 
 
 def _iso8601(timestamp):
-    # HAR accepts any ISO-8601 timestamp with an explicit offset.  Writing UTC
-    # (``Z``) was technically correct, but made a 12:22 China Standard Time
-    # capture appear as 04:22 and looked like stale traffic.  Keep the same
-    # epoch while rendering it in the workstation's local timezone.
+    # HAR 接受带明确偏移量的 ISO-8601 时间戳。直接写 UTC（``Z``）虽然技术上正确，
+    # 但会把北京时间 12:22 的抓包显示为 04:22，容易误以为是过期流量。
+    # 保留相同的时间戳数值，并按采集主机的本地时区输出。
     return datetime.datetime.fromtimestamp(
         timestamp, datetime.timezone.utc
     ).astimezone().isoformat(timespec="milliseconds")
@@ -240,7 +215,7 @@ def _har_cookies(headers, response=False):
                     item["secure"] = bool(morsel["secure"])
                 result.append(item)
         except Exception:
-            # A malformed cookie must not prevent the capture from being saved.
+            # Cookie 格式错误时不能影响抓包结果保存。
             pass
     return result
 
@@ -267,7 +242,7 @@ def _decompress_body(body, headers):
 
 
 def _body_text(body, headers):
-    """Returns (text, encoding, decoded_size, compression)."""
+    """返回（正文文本、编码、解码后大小、压缩方式）。"""
     raw_body = bytes(body or b"")
     decoded_body = _decompress_body(raw_body, headers)
     content_type = _header_value(headers, "content-type").lower()
@@ -418,9 +393,8 @@ def _transaction_to_har(transaction):
             "errors": transaction.get("errors", []),
         },
     }
-    # r0capture prefixes native connection IDs with the originating PID.  Put
-    # it in explicit metadata as well so HAR viewers and downstream scripts do
-    # not have to infer the source process from the opaque connection string.
+    # r0capture 会在 native 连接 ID 前加入来源 PID。
+    # 同时写入显式元数据，避免 HAR 查看器和下游脚本从不透明的连接字符串推断进程来源。
     process_prefix = str(connection_id).split(":", 1)[0]
     if process_prefix.isdigit():
         entry["_r0capture"]["processId"] = int(process_prefix)
@@ -628,7 +602,7 @@ class _Http1DirectionParser:
                 self._consume(consumed)
                 self._finish(body)
                 continue
-            # A response without Content-Length or chunking ends at connection close.
+            # 没有 Content-Length 且未使用分块编码的响应，以连接关闭作为结束。
             return
 
     def _finish(self, body):
@@ -855,7 +829,7 @@ class _Http2Connection:
                 self._finish_stream(stream_id, complete=True)
             return
 
-        # Header blocks without pseudo fields are trailers.
+        # 不包含伪首部字段的 Header 块属于 trailers。
         if direction == "out":
             transaction.setdefault("request_trailers", []).extend(regular)
             if end_stream:
@@ -886,7 +860,7 @@ class _Http2Connection:
             side.continuation = state
 
     def _settings(self, direction, payload, flags):
-        if flags & 0x1:  # ACK
+        if flags & 0x1:  # ACK 确认帧
             return
         opposite = "in" if direction == "out" else "out"
         for position in range(0, len(payload) - 5, 6):
@@ -968,7 +942,7 @@ class _Http2Connection:
             transaction["response_end"] = timestamp
             self._finish_stream(stream_id, complete=False)
         elif frame_type == self.FRAME_GOAWAY:
-            # Existing streams remain exportable and are finalized by close().
+            # 已存在的流仍可导出，并在 close() 时完成收尾。
             pass
 
     def _drain(self, direction, timestamp):
@@ -1098,7 +1072,7 @@ class _HarConnection:
 
 
 class HarRecorder:
-    """Reassembles captured HTTP/1.x and HTTP/2 plaintext into a HAR 1.2 file."""
+    """将捕获的 HTTP/1.x 和 HTTP/2 明文重组为 HAR 1.2 文件。"""
 
     def __init__(self, output_path):
         if HpackDecoder is None:
@@ -1117,14 +1091,12 @@ class HarRecorder:
 
     @staticmethod
     def _inline_redirect_responses(entries):
-        """Expose the terminal response and retain each wire 3xx as another entry.
+        """展示最终响应，并将每个 wire 层 3xx 响应保留为独立条目。
 
-        A HAR response must be internally consistent.  Copying only the body of
-        a followed redirect into a 3xx response makes viewers show a 302 status
-        next to a body that was actually returned by the terminal 2xx request.
-        For body-less redirects, replace the visible response as a whole, then
-        add a separate HAR entry containing the original 3xx status, headers,
-        body and Location value.  ``_r0capture`` links the two representations.
+        HAR 响应必须保持内部一致。跟随重定向后，如果只把最终正文复制到 3xx
+        响应中，查看器会显示 302 状态，却显示实际由最终 2xx 请求返回的正文。
+        对于无正文的重定向，先整体替换可见响应，再新增一条 HAR 条目保存原始
+        3xx 状态、响应头、正文和 Location；两个表示通过 ``_r0capture`` 关联。
         """
         original_entries = list(entries)
         targets = {}
@@ -1417,16 +1389,15 @@ def enrich_har_redirects(input_path, output_path):
 
 FRIDA_OPERATION_TIMEOUT = 5.0
 FRIDA_ATTACH_TIMEOUT = 8.0
-# A package worker must never be allowed to hold the controller's only child
-# attach slot indefinitely.  In particular, Android WebView/zygote descendants
-# can remain in a ptrace-stop after a failed attach.  The renderer filter below
-# avoids those targets altogether; this timeout is the final guard for any
-# other child that becomes stale while the app is restarting.
+# 不能让包内工作进程无限占用控制器唯一的子进程注入槽位。
+# Android WebView/zygote 派生进程在注入失败后可能停留在 ptrace-stop 状态。
+# 下方的渲染器过滤器会直接排除这些目标；此超时用于兜底处理应用重启期间
+# 变成失效状态的其他子进程。
 FRIDA_CHILD_ATTACH_TIMEOUT = 5.0
 
 
 def _call_with_timeout(label, operation, timeout=FRIDA_OPERATION_TIMEOUT, cleanup=None):
-    """Run a Frida device operation without leaving the CLI stuck indefinitely."""
+    """执行 Frida 设备操作，并避免命令行无限卡住。"""
     completed = threading.Event()
     state = {"value": None, "error": None, "timed_out": False}
 
@@ -1464,7 +1435,7 @@ def _looks_like_package_identifier(target):
 
 
 def _find_application(device, target):
-    """Returns an application matching a package identifier or visible name."""
+    """查找与包名或可见应用名称匹配的应用。"""
     if not isinstance(target, str):
         return None
     applications, error = _call_with_timeout(
@@ -1493,7 +1464,7 @@ def _find_application(device, target):
 
 
 def _resolve_application_identifier(device, target):
-    """Accepts either an Android package identifier or a visible app name."""
+    """接受 Android 包名或应用可见名称。"""
     if _looks_like_package_identifier(target):
         return target
     application = _find_application(device, target)
@@ -1503,7 +1474,7 @@ def _resolve_application_identifier(device, target):
 
 
 def _process_matches_application(process_info, package_name):
-    """Matches the app process and Android WebView/child processes for a package."""
+    """判断进程是否属于目标包及其 Android WebView/子进程。"""
     if not process_info or not package_name:
         return False
     process_name = str(getattr(process_info, "name", "") or "")
@@ -1515,13 +1486,12 @@ def _process_matches_application(process_info, package_name):
 
 
 def _is_webview_renderer_process(process_info):
-    """Returns True for Chromium/WebView sandbox renderer processes.
+    """判断进程是否为 Chromium/WebView 沙箱渲染进程。
 
-    Android WebView renderers are separate sandboxed processes.  Attaching to
-    them with ptrace/Frida is not equivalent to attaching to the host app: on
-    some vendor Trichrome builds the renderer aborts during the attach window,
-    and WebView then terminates the host app if its renderer-gone callback is
-    not handled.  Keep these processes out of the default package scanner.
+    Android WebView 渲染器运行在独立沙箱进程中。使用 ptrace/Frida 注入它们并不
+    等同于注入宿主应用；部分厂商的 Trichrome 构建会在注入期间终止渲染器，
+    若未正确处理 renderer-gone 回调，WebView 还会连带终止宿主应用。因此默认
+    将这些进程排除在包进程扫描之外。
     """
     name = str(getattr(process_info, "name", "") or "").lower()
     return (
@@ -1533,30 +1503,26 @@ def _is_webview_renderer_process(process_info):
 
 
 def _is_safe_package_child(process_info, package_name, main_pid=0, main_name=""):
-    """Selects package workers while excluding duplicate mains/renderers."""
+    """选择目标包的工作进程，同时排除重复主进程和渲染进程。"""
     pid = int(getattr(process_info, "pid", 0) or 0)
     if not pid or pid == int(main_pid or 0):
         return False
     if _is_webview_renderer_process(process_info):
         return False
     name = str(getattr(process_info, "name", "") or "")
-    # A second process with the bare package/visible application name is a
-    # restarted or cloned main process, not a declared worker. Re-attaching it
-    # while the original session is active causes the same app to be stopped
-    # repeatedly and is especially damaging during WebView startup.
+    # 使用纯包名或可见应用名称的第二个进程，通常是重启或克隆出的主进程，而不是声明的工作进程。
+    # 原会话仍存在时再次注入会反复停止同一个应用，尤其容易破坏 WebView 启动过程。
     if name == package_name or (main_name and name == main_name):
         return False
     return _process_matches_application(process_info, package_name)
 
 
 def _looks_like_main_process(process_info, package_name, visible_name=""):
-    """Returns True for a likely main process, excluding Android child names."""
+    """判断是否为可能的主进程，同时排除 Android 子进程名称。"""
     if not process_info:
         return False
-    # Never promote a Chromium/WebView renderer (or provider process exposed
-    # with the target package in its application metadata) to the main target.
-    # A renderer attach is unsafe on the Android 16/Trichrome build used by the
-    # target device and can make Crashpad abort the embedding application.
+    # 不能将 Chromium/WebView 渲染器（或应用元数据中带有目标包名的 provider 进程）提升为主目标。
+    # 在目标 Android 16/Trichrome 构建上注入渲染器并不安全，可能导致 Crashpad 终止宿主应用。
     if _is_webview_renderer_process(process_info):
         return False
     name = str(getattr(process_info, "name", "") or "")
@@ -1574,7 +1540,7 @@ def _looks_like_main_process(process_info, package_name, visible_name=""):
 
 def _find_running_main_process(device, package_name, visible_name="", preferred_pid=0,
                               return_status=False):
-    """Finds a main process without selecting :pushcore/WebView children."""
+    """查找主进程，不选择 :pushcore 或 WebView 子进程。"""
     candidates = []
     process_list, error = _call_with_timeout(
         "enumerate_processes", lambda: device.enumerate_processes(scope="full")
@@ -1591,11 +1557,9 @@ def _find_running_main_process(device, package_name, visible_name="", preferred_
     for process_info in process_list:
         if not _looks_like_main_process(process_info, package_name, visible_name):
             continue
-        # A few Android 16/MIUI builds leave descendants with the bare package
-        # name after the foreground process has restarted. Their ppid points
-        # back to another process of the same package and Frida attach waits
-        # forever while that stale process is being torn down. Never promote
-        # such a descendant to the new main target.
+        # 部分 Android 16/MIUI 构建在前台进程重启后仍会让派生进程保留纯包名。
+        # 它们的 ppid 指向同包的其他进程，旧进程退出期间 Frida attach 可能永久等待。
+        # 不要将此类派生进程提升为新的主目标。
         ppid = int((getattr(process_info, "parameters", {}) or {}).get("ppid", 0) or 0)
         if ppid and ppid in package_pids:
             continue
@@ -1604,9 +1568,8 @@ def _find_running_main_process(device, package_name, visible_name="", preferred_
         started = str((getattr(process_info, "parameters", {}) or {}).get("started", "") or "")
         candidates.append((score, started, process_info))
     if candidates:
-        # OEM metadata may expose both the main process and a long-lived worker
-        # under the same visible name. Prefer the newest matching process rather
-        # than blindly reusing the application's stale metadata PID.
+        # OEM 元数据可能以相同可见名称同时暴露主进程和长期工作进程。
+        # 优先选择最新的匹配进程，不要盲目复用应用元数据中的旧 PID。
         result = max(candidates, key=lambda item: (item[0], item[1]))[2]
         return (result, metadata_pid_fallback_ok) if return_status else result
     if preferred_pid:
@@ -1620,7 +1583,7 @@ def _find_running_main_process(device, package_name, visible_name="", preferred_
 
 
 def _spawn_target(device, process):
-    """Spawn an Android application through Frida without launch fallbacks."""
+    """通过 Frida Spawn Android 应用，不再使用其他启动兜底路径。"""
     if isinstance(process, int):
         raise ValueError("spawn mode requires an application name or package identifier, not a PID")
     requested_process = process
@@ -1657,50 +1620,39 @@ def _spawn_target(device, process):
 def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             ssllib="", isSpawn=False, wait=0, har=None, java_hooks=True,
             main_only=False, multi_process=True, native_metadata=True):
-    """Decrypts and logs a process's SSL traffic.
-    Hooks the functions SSL_read() and SSL_write() in a given process and logs
-    the decrypted data to the console and/or to a pcap file.
-    Args:
-      process: The target process's name (as a string) or process ID (as an int).
-      pcap: The file path to which the pcap file should be written.
-      har: The HAR 1.2 path used for reconstructed HTTP/1.x and HTTP/2 traffic.
-      verbose: If True, log the decrypted traffic to the console.
-      java_hooks: If True, enable Java Socket/Keystore hooks in addition to the
-        native SSL hooks. The complete capture profile enables this by default;
-        individual hooks are installed independently so an unavailable Android
-        class cannot abort the native capture.
-      main_only: If True, inject only the selected main process and skip
-        child-gating/package process scanning.
-      multi_process: If True in Attach mode, also scan and inject package child
-        processes. The complete capture profile enables this by default.
-      native_metadata: If True, call SSL/socket metadata helpers for endpoint and
-        session IDs. This remains enabled in the complete capture profile.
-    Raises:
-      NotImplementedError: Not running on a Linux or macOS system.
+    """采集进程的 SSL 明文流量并输出到控制台、PCAP 或 HAR。
+
+    参数：
+      process：目标进程名称（字符串）、包名或 PID（整数）。
+      pcap：PCAP 输出路径。
+      har：用于重组 HTTP/1.x 和 HTTP/2 流量的 HAR 1.2 输出路径。
+      verbose：是否在控制台输出详细明文、调用栈和 hexdump。
+      java_hooks：是否启用 Java Socket/Keystore Hook，默认开启；Java 类缺失时
+        不会影响 native SSL 采集。
+      main_only：是否只注入选定主进程并跳过子进程扫描。
+      multi_process：Attach 模式下是否扫描并注入目标包的子进程，默认开启。
+      native_metadata：是否查询 SSL/Socket 端点和会话元数据，默认开启。
     """
 
-    # Complete capture is the default. The host-side capture worker below keeps
-    # HAR/PCAP parsing and disk I/O off Frida's message callback, so all hooked
-    # bytes remain queued instead of slowing the target process.
+    # 默认使用完整采集配置。主机侧抓包工作线程负责 HAR/PCAP 解析和磁盘写入，
+    # 不在 Frida 消息回调中执行这些操作，使所有 Hook 数据保持排队，避免拖慢目标进程。
     if not isSpawn and not multi_process:
         main_only = True
 
-    # if platform.system() not in ("Darwin", "Linux"):
-    #   raise NotImplementedError("This function is only implemented for Linux and "
-    #                             "macOS systems.")
+    # 旧版仅支持 Linux/macOS 的平台限制已不再启用；当前逻辑由 Frida 运行时决定兼容性。
 
     def log_pcap(pcap_file, ssl_session_id, function, src_addr, src_port,
                  dst_addr, dst_port, data):
-        """Writes the captured data to a pcap file.
-        Args:
-          pcap_file: The opened pcap file.
-          ssl_session_id: The SSL session ID for the communication.
-          function: The function that was intercepted ("SSL_read" or "SSL_write").
-          src_addr: The source address of the logged packet.
-          src_port: The source port of the logged packet.
-          dst_addr: The destination address of the logged packet.
-          dst_port: The destination port of the logged packet.
-          data: The decrypted packet data.
+        """将捕获的数据写入 PCAP 文件。
+        参数：
+          pcap_file：已打开的 PCAP 文件对象。
+          ssl_session_id：通信使用的 SSL 会话 ID。
+          function：被拦截的函数（“SSL_read”或“SSL_write”）。
+          src_addr：数据包源地址。
+          src_port：数据包源端口。
+          dst_addr：数据包目的地址。
+          dst_port：数据包目的端口。
+          data：解密后的数据包内容。
         """
         t = time.time()
 
@@ -1715,31 +1667,31 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             seq, ack = (client_sent, server_sent)
 
         for writes in (
-                # PCAP record (packet) header
-                ("=I", int(t)),  # Timestamp seconds
-                ("=I", int((t * 1000000) % 1000000)),  # Timestamp microseconds
-                ("=I", 40 + len(data)),  # Number of octets saved
-                ("=i", 40 + len(data)),  # Actual length of packet
-                # IPv4 header
-                (">B", 0x45),  # Version and Header Length
-                (">B", 0),  # Type of Service
-                (">H", 40 + len(data)),  # Total Length
-                (">H", 0),  # Identification
-                (">H", 0x4000),  # Flags and Fragment Offset
-                (">B", 0xFF),  # Time to Live
-                (">B", 6),  # Protocol
-                (">H", 0),  # Header Checksum
-                (">I", src_addr),  # Source Address
-                (">I", dst_addr),  # Destination Address
-                # TCP header
-                (">H", src_port),  # Source Port
-                (">H", dst_port),  # Destination Port
-                (">I", seq),  # Sequence Number
-                (">I", ack),  # Acknowledgment Number
-                (">H", 0x5018),  # Header Length and Flags
-                (">H", 0xFFFF),  # Window Size
-                (">H", 0),  # Checksum
-                (">H", 0)):  # Urgent Pointer
+                # PCAP 记录（数据包）头
+                ("=I", int(t)),  # 时间戳：秒
+                ("=I", int((t * 1000000) % 1000000)),  # 时间戳：微秒
+                ("=I", 40 + len(data)),  # 保存的字节数
+                ("=i", 40 + len(data)),  # 数据包实际长度
+                # IPv4 头
+                (">B", 0x45),  # 版本和头长度
+                (">B", 0),  # 服务类型
+                (">H", 40 + len(data)),  # 总长度
+                (">H", 0),  # 标识
+                (">H", 0x4000),  # 标志和分片偏移
+                (">B", 0xFF),  # 生存时间
+                (">B", 6),  # 协议
+                (">H", 0),  # 头校验和
+                (">I", src_addr),  # 源地址
+                (">I", dst_addr),  # 目的地址
+                # TCP 头
+                (">H", src_port),  # 源端口
+                (">H", dst_port),  # 目的端口
+                (">I", seq),  # 序列号
+                (">I", ack),  # 确认号
+                (">H", 0x5018),  # 头长度和标志
+                (">H", 0xFFFF),  # 窗口大小
+                (">H", 0),  # 校验和
+                (">H", 0)):  # 紧急指针
             pcap_file.write(struct.pack(writes[0], writes[1]))
         pcap_file.write(data)
 
@@ -1854,8 +1806,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                     logger.info("%s", "".join(gen))
                 logger.info("%s", payload.get("stack", ""))
         except Exception:
-            # Never let a malformed packet or a closed output file terminate
-            # the worker before the sentinel can drain the remaining queue.
+            # 数据包格式错误或输出文件已关闭时，也不能让工作线程在哨兵项排空队列前退出。
             logger.exception("Capture worker rejected a fragment")
 
     def capture_worker():
@@ -1866,20 +1817,16 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             process_capture(item)
 
     def on_message(message, data, source_pid=None, source_label=None):
-        """Callback for errors and messages sent from Frida-injected JavaScript.
-        Logs captured packet data received from JavaScript to the console and/or a
-        pcap file. See https://www.frida.re/docs/messages/ for more detail on
-        Frida's messages.
-        Args:
-          message: A dictionary containing the message "type" and other fields
-              dependent on message type.
-          data: The string of captured decrypted data.
+        """处理 Frida 注入 JavaScript 发来的错误和消息。
+
+        将收到的捕获数据写入控制台和/或 PCAP 文件。消息结构参见 Frida 文档。
+        参数：
+          message：包含消息类型及其他字段的字典。
+          data：捕获到的解密数据。
         """
         if message["type"] == "error":
-            # A single optional Java hook or a renderer that exits while a
-            # buffer is being copied must not terminate the host controller or
-            # take down the target process. Native traffic messages continue
-            # to be consumed by the worker.
+            # 单个可选 Java Hook 失败，或渲染器在复制缓冲区期间退出，都不能终止主机控制器
+            # 或拉垮目标进程；native 流量消息仍由工作线程继续消费。
             logger.error("Frida script error: {}", message)
             return
         payload = message.get("payload") or {}
@@ -1931,8 +1878,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             try:
                 application = _find_application(device, process)
             except TimeoutError:
-                # The timed-out worker is isolated; reconnect before any
-                # fallback attach so two requests do not share a wedged RPC.
+                # 超时工作线程会被隔离；执行兜底注入前先重连，避免两个请求共享卡死的 RPC。
                 if host and 'manager' in locals() and manager is not None:
                     try:
                         manager.remove_remote_device(host)
@@ -1959,11 +1905,9 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                     logger.info("Attaching to running main process: package={} pid={} name={}",
                                 application.identifier, attach_target, process_label)
                 elif application.pid:
-                    # Keep the OEM metadata PID only when process enumeration
-                    # failed. If enumeration returned only nested/stale package
-                    # descendants, attaching that metadata PID reproduces the
-                    # WebView/Crashpad crash loop; package attach below produces
-                    # a clean not-running error instead.
+                    # 只有进程枚举失败时才保留 OEM 元数据 PID。
+                    # 如果枚举结果只有嵌套或过期的包进程，使用该 PID 会重现 WebView/Crashpad 崩溃循环；
+                    # 下面的包名注入会返回明确的“应用未运行”错误。
                     if process_scan_ok:
                         attach_target = application.pid
                         process_label = visible_name
@@ -2021,20 +1965,20 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             if isinstance(process, str):
                 application_package = _resolve_application_identifier(device, process)
     if wait > 0:
-        print(f"wait for {wait} seconds")
+        print(f"等待 {wait} 秒后开始采集。")
         time.sleep(wait)
 
     pcap_file = None
     if pcap:
         pcap_file = open(pcap, "wb", 0)
         for writes in (
-                ("=I", 0xa1b2c3d4),  # Magic number
-                ("=H", 2),  # Major version number
-                ("=H", 4),  # Minor version number
-                ("=i", time.timezone),  # GMT to local correction
-                ("=I", 0),  # Accuracy of timestamps
-                ("=I", 65535),  # Max length of captured packets
-                ("=I", 228)):  # Data link type (LINKTYPE_IPV4)
+                ("=I", 0xa1b2c3d4),  # 魔数
+                ("=H", 2),  # 主版本号
+                ("=H", 4),  # 次版本号
+                ("=i", time.timezone),  # GMT 到本地时间的修正值
+                ("=I", 0),  # 时间戳精度
+                ("=I", 65535),  # 捕获数据包的最大长度
+                ("=I", 228)):  # 数据链路类型（LINKTYPE_IPV4）
             pcap_file.write(struct.pack(writes[0], writes[1]))
 
     capture_worker_thread = threading.Thread(
@@ -2050,17 +1994,15 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
     sessions = {}
     pending_pids = set()
     sessions_lock = threading.RLock()
-    # Once shutdown starts, no background child attach may create a new
-    # session behind the main thread's cleanup pass.  This flag also lets a
-    # late attach worker detach its just-created session immediately.
+    # 开始关闭后，后台子进程注入不能在主线程清理之后创建新会话。
+    # 此标志也让延迟完成的注入工作线程立即分离刚创建的会话。
     closing = False
     monitor_stop = threading.Event()
     monitor_thread = None
     child_event_registered = False
-    # A renderer that is already in the process list may reject Frida attach
-    # (or time out while it is being torn down). Remember that result so the
-    # scanner does not repeatedly stop the whole app at the same
-    # renderer. This is a process-attach throttle, not a capture filter.
+    # 已出现在进程列表中的渲染器可能拒绝 Frida attach，或在退出期间超时。
+    # 记录结果，避免扫描器反复停止整个应用并尝试同一个渲染器。
+    # 这只是进程注入节流，不是抓包过滤。
     failed_child_pids = {}
     skipped_renderer_pids = set()
     child_attach_lock = threading.Lock()
@@ -2084,9 +2026,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             '"__R0CAPTURE_COLLECT_NATIVE_METADATA__"',
             json.dumps(bool(native_metadata)),
         )
-        # Set the library before the script's initial resolver pass. Calling
-        # setssllib() after load would install a second pair of interceptors
-        # and duplicate every captured byte.
+        # 在脚本首次解析函数前设置库名。脚本加载后再调用 setssllib() 会安装第二组拦截器，
+        # 导致每个捕获字节重复上报。
         script_source = script_source.replace(
             'var libname = "*libssl*";',
             'var libname = %s;' % json.dumps(ssllib or "*libssl*"),
@@ -2131,16 +2072,13 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                 pending_pids.add(child_pid)
         child_session = None
         try:
-            # Serialize attach attempts. Some Android WebView renderer
-            # processes are in a transient state where concurrent Frida
-            # attaches time out and cause the renderer to be killed.
+            # 串行执行注入。部分 Android WebView 渲染进程处于过渡状态时，并发 Frida attach
+            # 可能超时并杀死渲染器。
             with child_attach_lock:
                 if closing:
                     return
-                # Do not let a stale child stop the controller forever.  The
-                # timeout worker detaches a session that completes late, so a
-                # transient attach failure cannot leave the app or terminal
-                # permanently suspended.
+                # 不能让失效子进程永久阻塞控制器。超时工作线程会分离晚到的会话，
+                # 避免短暂注入失败让应用或终端一直处于挂起状态。
                 child_session, attach_error = _call_with_timeout(
                     "attach child %s" % child_pid,
                     lambda: device.attach(child_pid),
@@ -2160,10 +2098,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                         pass
                     return
                 if resume_child:
-                    # A child delivered through Frida child-gating is paused
-                    # until the controller explicitly resumes it. Scanned
-                    # processes are already running, so only the child-added
-                    # path sets this flag.
+                    # Frida child-gating 交付的子进程会暂停，直到控制器显式 resume。
+                    # 扫描到的进程已经在运行，因此只有 child-added 路径需要设置此标志。
                     device.resume(child_pid)
             logger.info("Attached child process: pid={} process={}", child_pid, label)
         except Exception as error:
@@ -2189,9 +2125,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             return
         if not _is_safe_package_child(
                 child, application_package, main_pid, process_label):
-            # In Attach mode this is normally a WebView renderer. In Spawn
-            # mode it may arrive through child-gating; resume it without
-            # injecting so Chromium can complete its own crash handling.
+            # Attach 模式下这里通常是 WebView 渲染器；Spawn 模式下可能由 child-gating 交付。
+            # 不注入而直接 resume，让 Chromium 完成自身的崩溃处理。
             if _is_webview_renderer_process(child) and child_pid not in skipped_renderer_pids:
                 skipped_renderer_pids.add(child_pid)
                 logger.info("Skipping WebView renderer attach: pid={} process={}",
@@ -2202,11 +2137,9 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                 except Exception:
                     pass
             return
-        # Child-gating pauses a freshly forked process. Resume it immediately
-        # and perform the potentially slow Frida attach off the event callback;
-        # a WebView sandbox renderer must never stall or crash its parent while
-        # its agent is synchronizing. The scanner still retries running package
-        # children, so this does not reduce the process coverage.
+        # child-gating 会暂停刚 fork 的进程。立即 resume，并在事件回调之外执行可能耗时的 Frida attach；
+        # WebView 沙箱渲染器同步 Agent 时不能阻塞或崩溃宿主进程。
+        # 扫描器仍会重试已运行的包子进程，因此不会减少覆盖范围。
         try:
             device.resume(child_pid)
         except Exception as error:
@@ -2247,12 +2180,9 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                     process_info, application_package, main_pid, process_label):
                 if not attach:
                     continue
-                # Never synchronously attach a package child from the main
-                # controller thread.  A push service or WebView renderer can
-                # be a binder dependency of the foreground process; the
-                # Frida attach briefly suspends it and script.load() may take
-                # longer than the app's ANR window.  Queue the same complete
-                # hook profile on the background attach worker instead.
+                # 不要在主控制器线程同步注入包子进程。推送服务或 WebView 渲染器可能是前台进程的 Binder 依赖；
+                # Frida attach 会短暂暂停它，而 script.load() 可能超过应用的 ANR 窗口。
+                # 将同一套完整 Hook 配置放入后台注入工作线程。
                 child_pid = int(getattr(process_info, "pid", 0) or 0)
                 if not child_pid or child_pid == main_pid:
                     continue
@@ -2278,10 +2208,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                 worker.start()
 
     def monitor_application_processes():
-        # Let the foreground process finish its first launch/resume cycle
-        # before touching push services and WebView renderers.  Child hooks
-        # are still complete; they are simply attached asynchronously after
-        # the app is responsive.
+        # 等待前台进程完成首次启动/resume，再处理推送服务和 WebView 渲染器。
+        # 子进程 Hook 仍然完整，只是在应用恢复响应后异步注入。
         if monitor_stop.wait(2.0):
             return
         scan_application_processes()
@@ -2304,10 +2232,9 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
         with child_attach_threads_lock:
             attach_threads = list(child_attach_threads)
             child_attach_threads.clear()
-        # Attach workers are daemons and observe ``closing``.  Do not wait for
-        # a Frida attach RPC here: on a renderer that is exiting, that RPC can
-        # remain in the native binding until the device transport notices it.
-        # The worker will detach a late session and then terminate on its own.
+        # 注入工作线程是守护线程并会观察 ``closing``。这里不要等待 Frida attach RPC；
+        # 正在退出的渲染器可能让 RPC 一直停留在 native 绑定中，直到设备传输层发现退出。
+        # 工作线程会分离晚到的会话，然后自行结束。
         with sessions_lock:
             active_sessions = [(pid,) + value for pid, value in sessions.items()]
             sessions.clear()
@@ -2354,9 +2281,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                 except Exception:
                     pass
 
-        # A 32 MiB native ring plus pending host messages can legitimately
-        # take longer than the old 750 ms deadline after a busy capture. Give
-        # the agent time to publish its final batches before detaching.
+        # 32 MiB native ring 加上主机侧待处理消息，在高负载抓包后可能确实超过旧的 750 ms 截止时间。
+        # 分离前给 Agent 足够时间发布最后一批数据。
         run_shutdown_phase("flush", flush_one, 3.0)
         run_shutdown_phase(
             "detach",
@@ -2381,10 +2307,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                     session.enable_child_gating()
                     logger.info("Frida child gating enabled for spawned pid={}", main_pid)
                 else:
-                    # Attach mode must never pause a live app while a WebView or
-                    # isolated renderer is synchronizing. The monitor scans and
-                    # attaches already-running children without a child-added
-                    # callback or global gating.
+                    # Attach 模式下，WebView 或独立渲染器同步期间不能暂停正在运行的应用。
+                    # 监控线程扫描并注入已运行的子进程，不使用 child-added 回调或全局 gating。
                     logger.info("Frida child monitoring enabled without gating for pid={}", main_pid)
             except Exception as error:
                 if child_event_registered:
@@ -2403,12 +2327,10 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
         )
         load_hooks(session, main_pid, process_label)
         if not main_only:
-            # The process-list RPC itself is cheap and keeps package children
-            # visible immediately; only the potentially blocking attach and
-            # script load happen on daemon workers.
-            # Enumerate now for diagnostics, but defer every child attach until
-            # the monitor's first delayed pass so the foreground app is never
-            # suspended during its launch/binder setup window.
+            # 进程列表 RPC 本身开销很小，可立即发现包子进程；只有可能阻塞的 attach 和脚本加载
+            # 在守护工作线程中执行。
+            # 现在先枚举用于诊断，但把子进程注入延后到监控线程的第一次延迟扫描，
+            # 避免前台应用在启动或 Binder 初始化期间被暂停。
             scan_application_processes(attach=False)
             monitor_thread = threading.Thread(
                 target=monitor_application_processes,
@@ -2434,7 +2356,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             har_recorder.close()
         raise
 
-    print("Press Ctrl+C to stop logging.")
+    print("按 Ctrl+C 停止采集。")
 
     resources_closed = False
 
@@ -2454,21 +2376,18 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
 
     stop_event = threading.Event()
     def stoplog(signum, frame):
-        # Signal handlers run on Python's main thread and may interrupt a
-        # Frida callback/transport operation.  Cleanup from inside the handler
-        # was the reason Ctrl+C could leave both the app and terminal stuck.
-        # Only set the event here; the normal finally block performs bounded
-        # cleanup after the main loop yields.
+        # 信号处理器运行在 Python 主线程，可能打断 Frida 回调或传输操作。
+        # 在处理器内部清理会导致 Ctrl+C 后应用和终端一起卡住。
+        # 这里仅设置事件，主循环让出后由 finally 代码块执行有界清理。
         if not stop_event.is_set():
-            print('You have stopped logging.')
+            print('采集已停止。')
         stop_event.set()
 
     signal.signal(signal.SIGINT, stoplog)
     signal.signal(signal.SIGTERM, stoplog)
     try:
-        # A single event loop lets Python dispatch Ctrl+C even while a Frida
-        # callback is busy. For piped/test stdin, consume EOF on a daemon
-        # watcher so the main thread remains interruptible as well.
+        # 单一事件循环让 Python 即使在 Frida 回调繁忙时也能分发 Ctrl+C。
+        # 对管道或测试输入，在守护线程中消费 EOF，确保主线程仍可被中断。
         stdin_is_tty = getattr(sys.stdin, "isatty", lambda: False)()
         if not stdin_is_tty:
             def stdin_watcher():
@@ -2498,9 +2417,9 @@ if __name__ == "__main__":
     class ArgParser(argparse.ArgumentParser):
 
         def error(self, message):
-            print("ssl_logger v" + __version__)
+            print("r0capture HAR Edition v" + __version__)
             print("by " + __author__)
-            print("Modified by BigFaceCat")
+            print("上游项目：r0ysue/r0capture")
             print("Error: " + message)
             print()
             print(self.format_help().replace("usage:", "Usage:"))
@@ -2509,50 +2428,49 @@ if __name__ == "__main__":
 
     parser = ArgParser(
         add_help=False,
-        description="Decrypts and logs a process's SSL traffic.",
+        description="采集 Android 进程的 SSL 明文，并输出为 PCAP 或 HAR 1.2。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=r"""
-Examples:
-    %(prog)s -pcap ssl.pcap openssl
+示例：
     %(prog)s -U -f -pcap ssl.pcap -har ssl.har com.example.app
-    %(prog)s -verbose 31337
-    %(prog)s -pcap log.pcap -verbose wget
-    %(prog)s -pcap log.pcap -ssl "*libssl.so*" com.bigfacecat.testdemo
+    %(prog)s -U -pcap capture.pcap -har capture.har com.example.app
+    %(prog)s -H 192.168.1.10:886 -pcap capture.pcap com.example.app
+    %(prog)s -U -f -verbose -pcap log.pcap com.example.app
 """)
 
-    args = parser.add_argument_group("Arguments")
-    args.add_argument("-pcap", '-p', metavar="<path>", required=False,
-                      help="Name of PCAP file to write")
-    args.add_argument("-har", "--har", metavar="<path>", required=False,
-                      help="Name of HAR 1.2 file to write (HTTP/1.x and HTTP/2)")
-    args.add_argument("-host", '-H', metavar="<192.168.1.1:27042>", required=False,
-                      help="connect to remote frida-server on HOST")
+    args = parser.add_argument_group("参数")
+    args.add_argument("-pcap", '-p', metavar="<路径>", required=False,
+                      help="PCAP 输出文件路径")
+    args.add_argument("-har", "--har", metavar="<路径>", required=False,
+                      help="HAR 1.2 输出文件路径（支持 HTTP/1.x 和 HTTP/2）")
+    args.add_argument("-host", '-H', metavar="<主机:端口>", required=False,
+                      help="连接 HOST 上的远程 frida-server")
     args.add_argument("-verbose", "-v", required=False, action="store_const", default=False,
-                      const=True, help="Show verbose output")
+                      const=True, help="输出详细日志、调用栈和 hexdump")
     args.add_argument("--java-hooks", dest="java_hooks", action="store_true", default=True,
-                      help="Enable complete Java Socket/Keystore capture (default)")
+                      help="启用完整 Java Socket/Keystore 采集（默认）")
     args.add_argument("--no-java-hooks", dest="java_hooks", action="store_false",
-                      help="Disable Java Socket/Keystore capture for diagnosis")
+                      help="关闭 Java Socket/Keystore 采集，用于故障诊断")
     args.add_argument("--main-only", action="store_true", default=False,
-                      help="Hook only the selected main process; do not inject child processes")
+                      help="只 Hook 选定的主进程，不注入子进程")
     args.add_argument("--multi-process", dest="multi_process", action="store_true", default=True,
-                      help="Capture matching package child processes (default)")
+                      help="采集目标包的匹配子进程（默认）")
     args.add_argument("--no-multi-process", dest="multi_process", action="store_false",
-                      help="Disable child-process injection for diagnosis")
+                      help="关闭子进程注入，用于故障诊断")
     args.add_argument("--native-metadata", dest="native_metadata", action="store_true", default=True,
-                      help="Enable SSL/socket endpoint and session metadata lookups (default)")
+                      help="启用 SSL/Socket 端点和会话元数据查询（默认）")
     args.add_argument("--no-native-metadata", dest="native_metadata", action="store_false",
-                      help="Disable endpoint/session metadata lookups for diagnosis")
-    args.add_argument("process", metavar="<process name | process id>",
-                      help="Process whose SSL calls to log")
-    args.add_argument("-ssl", default="", metavar="<lib>",
-                      help="SSL library to hook")
+                      help="关闭端点和会话元数据查询，用于故障诊断")
+    args.add_argument("process", metavar="<进程名 | PID>",
+                      help="需要采集 SSL 调用的进程：包名、应用名或 PID")
+    args.add_argument("-ssl", default="", metavar="<库匹配>",
+                      help="需要 Hook 的 SSL 库匹配模式")
     args.add_argument("--isUsb", "-U", default=False, action="store_true",
-                      help="connect to USB device")
+                      help="连接 USB 设备")
     args.add_argument("--isSpawn", "-f", default=False, action="store_true",
-                      help="if spawned app")
-    args.add_argument("-wait", "-w", type=int, metavar="<seconds>", default=0,
-                      help="Time to wait for the process")
+                      help="以 Spawn 模式启动应用")
+    args.add_argument("-wait", "-w", type=int, metavar="<秒数>", default=0,
+                      help="开始处理前等待的秒数")
 
     parsed = parser.parse_args()
     logger.add(f"{parsed.process.replace('.','_')}-{int(time.time())}.log", rotation="500MB", encoding="utf-8", enqueue=True, retention="10 days")

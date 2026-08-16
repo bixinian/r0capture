@@ -2,14 +2,14 @@
 # !/usr/bin/env python
 # -*- coding: latin-1 -*-
 
-# <-- removing this magic comment breaks Python 3.4 on Windows
+# 删除此编码声明会破坏 Windows 上的 Python 3.4 兼容性
 """
-1. Dump binary data to the following text format:
+1. 将二进制数据转储为以下文本格式：
 
 00000000: 00 00 00 5B 68 65 78 64  75 6D 70 5D 00 00 00 00  ...[hexdump]....
 00000010: 00 11 22 33 44 55 66 77  88 99 AA BB CC DD EE FF  .."3DUfw........
 
-It is similar to the one used by:
+格式与以下工具类似：
 Scapy
 00 00 00 5B 68 65 78 64 75 6D 70 5D 00 00 00 00  ...[hexdump]....
 00 11 22 33 44 55 66 77 88 99 AA BB CC DD EE FF  .."3DUfw........
@@ -19,8 +19,7 @@ Far Manager
 000000010: 00 11 22 33 44 55 66 77 ¦ 88 99 AA BB CC DD EE FF   ?"3DUfwª»ÌÝîÿ
 
 
-2. Restore binary data from the formats above as well
-   as from less exotic strings of raw hex
+2. 也可以从上述格式或普通十六进制字符串恢复二进制数据
 
 """
 
@@ -99,34 +98,34 @@ __history__ = \
      * working hexdump() function for Python 2
     """
 
-import binascii  # binascii is required for Python 3
+import binascii  # Python 3 需要 binascii
 import sys
 
-# --- constants
+# --- 常量
 PY3K = sys.version_info >= (3, 0)
 
 
-# --- workaround against Python consistency issues
+# --- Python 标准输出兼容性处理
 def normalize_py():
     ''' Problem 001 - sys.stdout in Python is by default opened in
-        text mode, and writes to this stdout produce corrupted binary
-        data on Windows
+        在文本模式下向该输出写入二进制数据会导致内容损坏
+        （Windows 尤其明显）
 
             python -c "import sys; sys.stdout.write('_\n_')" > file
             python -c "print(repr(open('file', 'rb').read()))"
     '''
     if sys.platform == "win32":
-        # set sys.stdout to binary mode on Windows
+        # 在 Windows 上将 sys.stdout 切换为二进制模式
         import os, msvcrt
         msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
 
 
-# --- - chunking helpers
+# --- 分块辅助函数
 def chunks(seq, size):
-    '''Generator that cuts sequence (bytes, memoryview, etc.)
-       into chunks of given size. If `seq` length is not multiply
-       of `size`, the lengh of the last chunk returned will be
-       less than requested.
+    '''将序列（bytes、memoryview 等）切分
+       为指定大小的块；如果 `seq` 长度不是
+       `size` 的整数倍，最后一块会
+       小于指定大小。
 
        >>> list( chunks([1,2,3,4,5,6,7], 3) )
        [[1, 2, 3], [4, 5, 6], [7]]
@@ -139,8 +138,8 @@ def chunks(seq, size):
 
 
 def chunkread(f, size):
-    '''Generator that reads from file like object. May return less
-       data than requested on the last read.'''
+    '''从类文件对象读取数据并分块；最后一次读取可能少于
+       请求大小。'''
     c = f.read(size)
     while len(c):
         yield c
@@ -148,22 +147,22 @@ def chunkread(f, size):
 
 
 def genchunks(mixed, size):
-    '''Generator to chunk binary sequences or file like objects.
-       The size of the last chunk returned may be less than
-       requested.'''
+    '''将二进制序列或类文件对象分块。
+       返回的最后一块可能小于
+       请求大小。'''
     if hasattr(mixed, 'read'):
         return chunkread(mixed, size)
     else:
         return chunks(mixed, size)
 
 
-# --- - /chunking helpers
+# --- 分块辅助函数结束
 
 
 def dehex(hextext):
     """
-    Convert from hex string to binary data stripping
-    whitespaces from `hextext` if necessary.
+    将十六进制字符串转换为二进制数据，必要时去除
+    `hextext` 中的空白字符。
     """
     if PY3K:
         return bytes.fromhex(hextext)
@@ -174,10 +173,10 @@ def dehex(hextext):
 
 def dump(binary, size=2, sep=' '):
     '''
-    Convert binary data (bytes in Python 3 and str in
-    Python 2) to hex string like '00 DE AD BE EF'.
-    `size` argument specifies length of text chunks
-    and `sep` sets chunk separator.
+    将二进制数据（Python 3 中为 bytes，Python 2 中为 str）
+    转换为类似 '00 DE AD BE EF' 的十六进制字符串。
+    `size` 指定文本块长度，
+    `sep` 指定块之间的分隔符。
     '''
     hexstr = binascii.hexlify(binary)
     if PY3K:
@@ -187,7 +186,7 @@ def dump(binary, size=2, sep=' '):
 
 def dumpgen(data, only_str):
     '''
-    Generator that produces strings:
+    生成十六进制转储文本行：
 
     '00000000: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  ................'
     '''
@@ -195,15 +194,15 @@ def dumpgen(data, only_str):
     for addr, d in enumerate(generator):
         line = ""
         if not only_str:
-            # 00000000:
+            # 地址示例：00000000:
             line = '%08X: ' % (addr * 16)
-            # 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00
+            # 十六进制字节示例：00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00
             dumpstr = dump(d)
             line += dumpstr[:8 * 3]
-            if len(d) > 8:  # insert separator if needed
+            if len(d) > 8:  # 必要时插入分隔符
                 line += ' ' + dumpstr[8 * 3:]
-            # ................
-            # calculate indentation, which may be different for the last line
+            # ASCII 可打印区域
+            # 计算缩进，最后一行的缩进可能不同
             pad = 2
             if len(d) < 16:
                 pad += 3 * (16 - len(d))
@@ -212,7 +211,7 @@ def dumpgen(data, only_str):
             line += ' ' * pad
 
         for byte in d:
-            # printable ASCII range 0x20 to 0x7E
+            # 可打印 ASCII 范围 0x20 到 0x7E
             if not PY3K:
                 byte = ord(byte)
             if 0x20 <= byte <= 0x7E:
@@ -224,17 +223,17 @@ def dumpgen(data, only_str):
 
 def hexdump(data, result='print', only_str=False):
     '''
-    Transform binary data to the hex dump text format:
+    将二进制数据转换为十六进制转储文本格式：
 
     00000000: 00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  ................
 
       [x] data argument as a binary string
       [x] data argument as a file like object
 
-    Returns result depending on the `result` argument:
-      'print'     - prints line by line
-      'return'    - returns single string
-      'generator' - returns generator that produces lines
+    根据 `result` 参数返回不同结果：
+      'print'     - 逐行打印
+      'return'    - 返回单个字符串
+      'generator' - 返回逐行生成器
     '''
     if PY3K and type(data) == str:
         raise TypeError('Abstract unicode data (expected bytes sequence)')
@@ -253,39 +252,39 @@ def hexdump(data, result='print', only_str=False):
 
 def restore(dump):
     '''
-    Restore binary data from a hex dump.
-      [x] dump argument as a string
-      [ ] dump argument as a line iterator
+    从十六进制转储恢复二进制数据。
+      [x] `dump` 参数为字符串
+      [ ] `dump` 参数为行迭代器
 
-    Supported formats:
+    支持的格式：
       [x] hexdump.hexdump
       [x] Scapy
       [x] Far Manager
     '''
-    minhexwidth = 2 * 16  # minimal width of the hex part - 00000... style
-    bytehexwidth = 3 * 16 - 1  # min width for a bytewise dump - 00 00 ... style
+    minhexwidth = 2 * 16  # 十六进制部分的最小宽度（00000... 格式）
+    bytehexwidth = 3 * 16 - 1  # 逐字节转储的最小宽度（00 00 ... 格式）
 
     result = bytes() if PY3K else ''
     if type(dump) != str:
         raise TypeError('Invalid data for restore')
 
-    text = dump.strip()  # ignore surrounding empty lines
+    text = dump.strip()  # 忽略首尾空行
     for line in text.split('\n'):
-        # strip address part
+        # 去除地址部分
         addrend = line.find(':')
-        if 0 < addrend < minhexwidth:  # : is not in ascii part
+        if 0 < addrend < minhexwidth:  # 冒号不属于 ASCII 部分
             line = line[addrend + 1:]
         line = line.lstrip()
-        # check dump type
-        if line[2] == ' ':  # 00 00 00 ...  type of dump
-            # check separator
-            sepstart = (2 + 1) * 7 + 2  # ('00'+' ')*7+'00'
+        # 判断转储格式
+        if line[2] == ' ':  # 00 00 00 ...：标准转储格式
+            # 检查分隔符
+            sepstart = (2 + 1) * 7 + 2  # ('00'+' ')*7+'00'：前 8 个字节的布局
             sep = line[sepstart:sepstart + 3]
-            if sep[:2] == '  ' and sep[2:] != ' ':  # ...00 00  00 00...
+            if sep[:2] == '  ' and sep[2:] != ' ':  # ...00 00  00 00...：双空格分隔格式
                 hexdata = line[:bytehexwidth + 1]
-            elif sep[2:] == ' ':  # ...00 00 | 00 00...  - Far Manager
+            elif sep[2:] == ' ':  # ...00 00 | 00 00...：Far Manager 格式
                 hexdata = line[:sepstart] + line[sepstart + 3:bytehexwidth + 2]
-            else:  # ...00 00 00 00... - Scapy, no separator
+            else:  # ...00 00 00 00... - Scapy，无分隔符
                 hexdata = line[:bytehexwidth]
             line = hexdata
         result += dehex(line)
@@ -300,7 +299,7 @@ def runtest(logfile=None):
         def __init__(self, stream1, stream2):
             self.outputs = [stream1, stream2]
 
-        # -- methods from sys.stdout / sys.stderr
+        # -- sys.stdout / sys.stderr 相关方法
         def write(self, data):
             for stream in self.outputs:
                 if PY3K:
@@ -319,7 +318,7 @@ def runtest(logfile=None):
 
     if logfile:
         openlog = open(logfile, 'wb')
-        # copy stdout and stderr streams to log file
+        # 将 stdout 和 stderr 流复制到日志文件
         savedstd = sys.stderr, sys.stdout
         sys.stderr = TeeOutput(sys.stderr, openlog)
         sys.stdout = TeeOutput(sys.stdout, openlog)
@@ -334,27 +333,27 @@ def runtest(logfile=None):
 00000010: 00 11 22 33 44 55 66 77  88 99 0A BB CC DD EE FF  .."3DUfw........\
 '''
 
-    # get path to hexfile.bin
-    # this doesn't work from .zip
+    # 获取 hexfile.bin 路径
+    # 从 .zip 运行时不可用
     #   import os.path as osp
     #   hexfile = osp.dirname(osp.abspath(__file__)) + '/hexfile.bin'
-    # this doesn't work either
+    # 该方式同样不可用
     #   hexfile = osp.dirname(sys.modules[__name__].__file__) + '/hexfile.bin'
-    # this works
+    # 此方式可用
     import pkgutil
     bin = pkgutil.get_data('hexdump', 'data/hexfile.bin')
 
-    # varios length of input data
+    # 不同长度的输入数据
     hexdump(b'zzzz' * 12)
     hexdump(b'o' * 17)
     hexdump(b'p' * 24)
     hexdump(b'q' * 26)
-    # allowable character set filter
+    # 可接受字符集过滤
     hexdump(b'line\nfeed\r\ntest')
     hexdump(b'\x00\x00\x00\x5B\x68\x65\x78\x64\x75\x6D\x70\x5D\x00\x00\x00\x00'
             b'\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\x0A\xBB\xCC\xDD\xEE\xFF')
     print('---')
-    # dumping file-like binary object to screen (default behavior)
+    # 将类文件二进制对象转储到屏幕（默认行为）
     hexdump(bin)
     print('return output')
     hexout = hexdump(bin, result='return')
@@ -364,7 +363,7 @@ def runtest(logfile=None):
     assert next(hexgen) == expected.split('\n')[0], 'hex generator 1 didn\'t match'
     assert next(hexgen) == expected.split('\n')[1], 'hex generator 2 didn\'t match'
 
-    # binary restore test
+    # 二进制恢复测试
     bindata = restore(
         '''
         00000000: 00 00 00 5B 68 65 78 64  75 6D 70 5D 00 00 00 00  ...[hexdump]....
@@ -435,9 +434,9 @@ def main():
         parser.print_help()
         sys.exit(-1)
     else:
-        ## dump file
+        ## 转储文件
         if not options.restore:
-            # [x] memory effective dump
+            # [x] 内存高效转储
             if args[0] == '-':
                 if not PY3K:
                     hexdump(sys.stdin)
@@ -446,9 +445,9 @@ def main():
             else:
                 hexdump(open(args[0], 'rb'))
 
-        ## restore file
+        ## 恢复文件
         else:
-            # prepare input stream
+            # 准备输入流
             if args[0] == '-':
                 instream = sys.stdin
             else:
@@ -457,12 +456,12 @@ def main():
                 else:
                     instream = open(args[0], 'rb')
 
-            # output stream
-            # [ ] memory efficient restore
+            # 输出流
+            # [ ] 内存高效恢复
             if PY3K:
                 sys.stdout.buffer.write(restore(instream.read()))
             else:
-                # Windows - binary mode for sys.stdout to prevent data corruption
+                # Windows：将 sys.stdout 设为二进制模式，防止数据损坏
                 normalize_py()
                 sys.stdout.write(restore(instream.read()))
 
@@ -470,10 +469,10 @@ def main():
 if __name__ == '__main__':
     main()
 
-# [x] file restore from command line utility
-# [ ] write dump with LF on Windows for consistency
-# [ ] encoding param for hexdump()ing Python 3 str if anybody requests that
+# [x] 命令行工具的文件恢复
+# [ ] Windows 下使用 LF 写入转储，保持一致性
+# [ ] 如有需要，为 Python 3 字符串 hexdump 增加编码参数
 
-# [ ] document chunking API
-# [ ] document hexdump API
-# [ ] blog about sys.stdout text mode problem on Windows
+# [ ] 编写分块 API 文档
+# [ ] 编写 hexdump API 文档
+# [ ] 记录 Windows 下 sys.stdout 文本模式问题
