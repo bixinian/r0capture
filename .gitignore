@@ -1,0 +1,14 @@
+# Python cache and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local capture/output artifacts
+*.log
+*.har
+*.pcap
+*.bak
+.tmp_*
+
+# Local cloud/project scratch copies
+.python-version
