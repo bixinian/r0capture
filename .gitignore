@@ -9,6 +9,7 @@ __pycache__/
 *.pcap
 *.bak
 .tmp_*
+output/
 
 # Local cloud/project scratch copies
 .python-version

@@ -21,7 +21,11 @@ rpc.exports = {
       if (nativeRingDrain(2048) === 0) break;
     }
     flushCaptureBatch();
-    return true;
+    var overflow = 0;
+    try {
+      if (nativeRingState !== null) overflow = nativeRingState.add(12).readU32();
+    } catch (error) {}
+    return { "ring_overflow": overflow };
   }
 };
 
@@ -45,6 +49,7 @@ var socketAddressCache = {};
 var socketAddressCacheSize = 0;
 
 var libname = "*libssl*";
+var sslApiMode = "__R0CAPTURE_SSL_API__";
 var processLabel = "__R0CAPTURE_PROCESS_LABEL__";
 var collectStacks = "__R0CAPTURE_COLLECT_STACKS__" === "true";
 var enableJavaHooks = "__R0CAPTURE_ENABLE_JAVA_HOOKS__" === "true";
@@ -395,10 +400,13 @@ function initializeGlobals() {
     }
     return matches;
   }
-  var readMatches = collectSslMatches("SSL_read");
-  var writeMatches = collectSslMatches("SSL_write");
+  var readFunctionName = sslApiMode === "ex" ? "SSL_read_ex" : "SSL_read";
+  var writeFunctionName = sslApiMode === "ex" ? "SSL_write_ex" : "SSL_write";
+  var readMatches = collectSslMatches(readFunctionName);
+  var writeMatches = collectSslMatches(writeFunctionName);
   if (readMatches.length == 0 || writeMatches.length == 0) {
-    throw "Could not find SSL_read/SSL_write in configured SSL libraries";
+    throw "Could not find " + readFunctionName + "/" + writeFunctionName +
+      " in configured SSL libraries";
   }
   var readSeen = {};
   var writeSeen = {};
@@ -426,18 +434,18 @@ function initializeGlobals() {
       }
     }
   }
-  addresses["SSL_read"] = selectedRead.address;
-  addresses["SSL_write"] = selectedWrite.address;
+  addresses[readFunctionName] = selectedRead.address;
+  addresses[writeFunctionName] = selectedWrite.address;
   metadataReadAddresses = {};
   metadataWriteAddresses = {};
-  metadataReadAddresses[pointerKey(selectedRead.address)] = true;
+  metadataReadAddresses[pointerKey(selectedRead.address)] = sslApiMode !== "ex";
   var readOwner = (selectedRead.name || "").toLowerCase().split("!")[0];
   var writeOwner = (selectedWrite.name || "").toLowerCase().split("!")[0];
   if (readOwner === writeOwner) {
-    metadataWriteAddresses[pointerKey(selectedWrite.address)] = true;
+    metadataWriteAddresses[pointerKey(selectedWrite.address)] = sslApiMode !== "ex";
   }
-  console.log("[*] Selected SSL_read from: " + selectedRead.name);
-  console.log("[*] Selected SSL_write from: " + selectedWrite.name);
+  console.log("[*] Selected " + readFunctionName + " from: " + selectedRead.name);
+  console.log("[*] Selected " + writeFunctionName + " from: " + selectedWrite.name);
 
   SSL_get_fd = return_zero;
   SSL_get_session = return_zero;
@@ -823,13 +831,59 @@ function attachSslWrite(address, allowMetadata) {
   } catch (error) { console.log("[*] SSL_write hook skipped: " + error); }
 }
 
+function readSizeT(pointer) {
+  if (pointer === null || pointer.isNull()) return 0;
+  try {
+    return Process.pointerSize === 8 ? pointer.readU64().toNumber() : pointer.readU32();
+  } catch (error) {
+    return 0;
+  }
+}
+
+function attachSslEx(address, isRead) {
+  var functionName = isRead ? "SSL_read_ex" : "SSL_write_ex";
+  try {
+    Interceptor.attach(address, {
+      onEnter: function (args) {
+        this.ssl = args[0];
+        this.buf = args[1];
+        this.requested = Process.pointerSize === 8
+          ? parseInt(args[2].toString(), 16)
+          : args[2].toUInt32();
+        this.actual = args[3];
+        this.captureState = enterNativeCapture(
+          isRead ? "read" : "write", this.ssl, this.threadId
+        );
+      },
+      onLeave: function (retval) {
+        try {
+          var actual = readSizeT(this.actual);
+          if (retval.toInt32() > 0 && actual > 0 &&
+              this.captureState && this.captureState.capture) {
+            enqueueCaptured(
+              buildSslMessage(this.ssl, isRead, false, functionName, ""),
+              this.buf, Math.min(actual, this.requested)
+            );
+          }
+        } finally {
+          leaveNativeCapture(this.captureState);
+        }
+      }
+    });
+  } catch (error) {
+    console.log("[*] " + functionName + " hook skipped: " + error);
+  }
+}
+
 for (var readIndex = 0; readIndex < sslReadAddresses.length; readIndex++) {
   var readAddress = sslReadAddresses[readIndex];
-  attachSslRead(readAddress, !!metadataReadAddresses[pointerKey(readAddress)]);
+  if (sslApiMode === "ex") attachSslEx(readAddress, true);
+  else attachSslRead(readAddress, !!metadataReadAddresses[pointerKey(readAddress)]);
 }
 for (var writeIndex = 0; writeIndex < sslWriteAddresses.length; writeIndex++) {
   var writeAddress = sslWriteAddresses[writeIndex];
-  attachSslWrite(writeAddress, !!metadataWriteAddresses[pointerKey(writeAddress)]);
+  if (sslApiMode === "ex") attachSslEx(writeAddress, false);
+  else attachSslWrite(writeAddress, !!metadataWriteAddresses[pointerKey(writeAddress)]);
 }
 hooksInstalled = true;
 
