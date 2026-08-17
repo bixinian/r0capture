@@ -22,7 +22,7 @@ HTTP/2 的 HAR 解码需要 hpack；详细模式使用仓库内的 myhexdump.py�
 """
 
 __author__ = "geffner@google.com (Jason Geffner)"
-__version__ = "2.1.8-har"
+__version__ = "2.2.1-har"
 __upstream__ = "https://github.com/r0ysue/r0capture"
 
 # Windows 用户可按需安装以下依赖：
@@ -122,11 +122,44 @@ def show_banner():
         pass
 
 
+def _safe_output_component(value):
+    """生成可用于 Windows/Linux 目录名的稳定目标标识。"""
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(value or "target"))
+    text = re.sub(r"\s+", "_", text).strip(" ._")
+    return (text or "target")[:96]
+
+
+def build_output_paths(process, output_dir=None, pcap=None, har=None,
+                       enable_pcap=True, enable_har=True, run_id=None):
+    """为一次采集生成按类型和目标分类的默认输出路径。"""
+    run_id = run_id or datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    target = _safe_output_component(process)
+    root = (Path(output_dir).expanduser() if output_dir else
+            Path(__file__).resolve().parent / "output").resolve()
+
+    log_path = root / "logs" / target / ("r0capture_%s.log" % run_id)
+    pcap_path = None
+    har_path = None
+    if enable_pcap:
+        pcap_path = (Path(pcap).expanduser().resolve() if pcap else
+                     root / "pcap" / target / ("capture_%s.pcap" % run_id))
+    if enable_har:
+        har_path = (Path(har).expanduser().resolve() if har else
+                    root / "har" / target / ("capture_%s.har" % run_id))
+
+    for path in (log_path, pcap_path, har_path):
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+    return {"root": root, "log": log_path, "pcap": pcap_path, "har": har_path}
+
+
 # ssl_sessions[<SSL_SESSION id>] =（客户端发送字节数，服务端发送字节数）
 ssl_sessions = {}
 
 HTTP2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-TRAFFIC_FUNCTIONS = {"SSL_read", "SSL_write", "HTTP_recv", "HTTP_send"}
+READ_FUNCTIONS = {"SSL_read", "SSL_read_ex", "HTTP_recv"}
+WRITE_FUNCTIONS = {"SSL_write", "SSL_write_ex", "HTTP_send"}
+TRAFFIC_FUNCTIONS = READ_FUNCTIONS | WRITE_FUNCTIONS
 
 
 def _iter_capture_records(payload, data, received_at=None):
@@ -402,6 +435,11 @@ def _transaction_to_har(transaction):
         entry["_r0capture"]["http2StreamId"] = transaction["stream_id"]
     if transaction.get("pushed"):
         entry["_r0capture"]["serverPush"] = True
+    if transaction.get("resource_type") == "websocket":
+        # HAR 1.2 本身没有 WebSocket 消息模型。Chrome 从 DevTools 76 起
+        # 使用以下下划线字段导出消息；保留标准 101 握手条目的同时兼容该格式。
+        entry["_resourceType"] = "websocket"
+        entry["_webSocketMessages"] = transaction.setdefault("websocket_messages", [])
     return entry
 
 
@@ -497,6 +535,147 @@ def _parse_chunked(data):
             raise ValueError("invalid HTTP chunk terminator")
 
 
+class _WebSocketParser:
+    MAX_FRAME_SIZE = 64 * 1024 * 1024
+
+    def __init__(self, message_type, sink):
+        self.message_type = message_type
+        self.sink = sink
+        self.buffer = bytearray()
+        self.buffer_start = None
+        self.permessage_deflate = False
+        self.fragment_opcode = None
+        self.fragment_payload = bytearray()
+        self.fragment_compressed = False
+        self.fragment_time = None
+        self.errors = []
+
+    def feed(self, data, timestamp):
+        if data:
+            if not self.buffer:
+                self.buffer_start = timestamp
+            self.buffer.extend(data)
+        self._drain(timestamp)
+
+    @staticmethod
+    def _unmask(payload, mask):
+        return bytes(value ^ mask[index & 3] for index, value in enumerate(payload))
+
+    def _message(self, opcode, payload, timestamp, compressed=False):
+        raw_payload = bytes(payload)
+        encoding = None
+        if compressed and self.permessage_deflate:
+            try:
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                raw_payload = decompressor.decompress(raw_payload + b"\x00\x00\xff\xff")
+            except zlib.error as error:
+                encoding = "base64"
+                self.errors.append("WebSocket permessage-deflate decode failed: %s" % error)
+        if opcode == 1 and encoding is None:
+            try:
+                data = raw_payload.decode("utf-8")
+            except UnicodeDecodeError:
+                data = base64.b64encode(raw_payload).decode("ascii")
+                encoding = "base64"
+        else:
+            data = base64.b64encode(raw_payload).decode("ascii")
+            encoding = "base64"
+        message = {
+            "type": self.message_type,
+            "time": float(timestamp),
+            "opcode": int(opcode),
+            "data": data,
+        }
+        if encoding:
+            message["_encoding"] = encoding
+        if compressed:
+            message["_compressed"] = True
+        self.sink(message)
+
+    def _frame(self, fin, rsv1, opcode, payload, timestamp):
+        if opcode in (8, 9, 10):
+            if not fin:
+                self.errors.append("fragmented WebSocket control frame")
+            self._message(opcode, payload, timestamp, compressed=False)
+            return
+        if opcode in (1, 2):
+            if self.fragment_opcode is not None:
+                self.errors.append("new WebSocket message before continuation completed")
+                self.fragment_opcode = None
+                self.fragment_payload.clear()
+            if fin:
+                self._message(opcode, payload, timestamp, compressed=rsv1)
+            else:
+                self.fragment_opcode = opcode
+                self.fragment_payload = bytearray(payload)
+                self.fragment_compressed = rsv1
+                self.fragment_time = timestamp
+            return
+        if opcode == 0:
+            if self.fragment_opcode is None:
+                self.errors.append("unexpected WebSocket continuation frame")
+                return
+            self.fragment_payload.extend(payload)
+            if fin:
+                self._message(
+                    self.fragment_opcode, self.fragment_payload,
+                    self.fragment_time or timestamp,
+                    compressed=self.fragment_compressed,
+                )
+                self.fragment_opcode = None
+                self.fragment_payload.clear()
+                self.fragment_compressed = False
+                self.fragment_time = None
+            return
+        self.errors.append("unsupported WebSocket opcode=%d" % opcode)
+
+    def _drain(self, timestamp):
+        while len(self.buffer) >= 2:
+            first, second = self.buffer[0], self.buffer[1]
+            fin = bool(first & 0x80)
+            rsv1 = bool(first & 0x40)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            length = second & 0x7F
+            position = 2
+            if length == 126:
+                if len(self.buffer) < position + 2:
+                    return
+                length = struct.unpack(">H", self.buffer[position:position + 2])[0]
+                position += 2
+            elif length == 127:
+                if len(self.buffer) < position + 8:
+                    return
+                length = struct.unpack(">Q", self.buffer[position:position + 8])[0]
+                position += 8
+            if length > self.MAX_FRAME_SIZE:
+                self.errors.append("WebSocket frame exceeds 64 MiB")
+                self.buffer.clear()
+                return
+            mask = None
+            if masked:
+                if len(self.buffer) < position + 4:
+                    return
+                mask = bytes(self.buffer[position:position + 4])
+                position += 4
+            total = position + length
+            if len(self.buffer) < total:
+                return
+            payload = bytes(self.buffer[position:total])
+            del self.buffer[:total]
+            frame_time = self.buffer_start or timestamp
+            self.buffer_start = timestamp if self.buffer else None
+            if mask:
+                payload = self._unmask(payload, mask)
+            self._frame(fin, rsv1, opcode, payload, frame_time)
+
+    def close(self):
+        if self.buffer:
+            self.errors.append("capture ended with incomplete WebSocket frame")
+        if self.fragment_opcode is not None:
+            self.errors.append("capture ended with incomplete WebSocket message")
+
+
 class _Http1DirectionParser:
     def __init__(self, is_request, on_message, response_body_policy=None):
         self.is_request = is_request
@@ -506,8 +685,16 @@ class _Http1DirectionParser:
         self.buffer_start = None
         self.last_timestamp = None
         self.current = None
+        self.paused = False
 
     def feed(self, data, timestamp):
+        if self.paused:
+            if data:
+                if not self.buffer:
+                    self.buffer_start = timestamp
+                self.buffer.extend(data)
+            self.last_timestamp = timestamp
+            return
         if data:
             if not self.buffer:
                 self.buffer_start = timestamp
@@ -556,6 +743,8 @@ class _Http1DirectionParser:
 
     def _drain(self):
         while True:
+            if self.paused:
+                return
             if self.current is None:
                 header_end = _find_header_end(self.buffer)
                 if header_end is None:
@@ -614,6 +803,12 @@ class _Http1DirectionParser:
         message["end"] = self.last_timestamp or current["start"]
         self.on_message(message)
 
+    def take_buffer(self):
+        data = bytes(self.buffer)
+        self.buffer.clear()
+        self.buffer_start = None
+        return data
+
     def close(self, timestamp):
         self.last_timestamp = timestamp
         if self.current is not None and self.current["mode"] == "close":
@@ -635,6 +830,16 @@ class _Http1Connection:
         self.response_parser = _Http1DirectionParser(
             False, self._on_response, self._response_has_no_body
         )
+        self.websocket = False
+        self.websocket_entry = None
+        self.websocket_parsers = {
+            "out": _WebSocketParser("send", self._on_websocket_message),
+            "in": _WebSocketParser("receive", self._on_websocket_message),
+        }
+
+    def _on_websocket_message(self, message):
+        if self.websocket_entry is not None:
+            self.websocket_entry.setdefault("_webSocketMessages", []).append(message)
 
     def _response_has_no_body(self, message):
         if not self.pending:
@@ -659,6 +864,8 @@ class _Http1Connection:
         })
         transaction["errors"].extend(message.get("errors", []))
         self.pending.append(transaction)
+        if _header_value(message["headers"], "upgrade").lower() == "websocket":
+            self.request_parser.paused = True
 
     def _on_response(self, message):
         if 100 <= message["status"] < 200 and message["status"] != 101:
@@ -686,15 +893,53 @@ class _Http1Connection:
             "complete": True,
         })
         transaction["errors"].extend(message.get("errors", []))
-        self.entry_sink(transaction)
+        request_upgrade = _header_value(transaction["request_headers"], "upgrade").lower()
+        response_upgrade = _header_value(message["headers"], "upgrade").lower()
+        is_websocket = (
+            message["status"] == 101
+            and request_upgrade == "websocket"
+            and response_upgrade == "websocket"
+        )
+        if is_websocket:
+            transaction["resource_type"] = "websocket"
+            transaction["websocket_messages"] = []
+        self.websocket_entry = self.entry_sink(transaction) if is_websocket else None
+        if is_websocket:
+            self.websocket = True
+            extension = _header_value(message["headers"], "sec-websocket-extensions").lower()
+            compressed = "permessage-deflate" in extension
+            for parser in self.websocket_parsers.values():
+                parser.permessage_deflate = compressed
+            self.request_parser.paused = True
+            self.response_parser.paused = True
+            outgoing = self.request_parser.take_buffer()
+            incoming = self.response_parser.take_buffer()
+            if outgoing:
+                self.websocket_parsers["out"].feed(outgoing, message["end"])
+            if incoming:
+                self.websocket_parsers["in"].feed(incoming, message["end"])
+        elif request_upgrade == "websocket":
+            self.request_parser.paused = False
+            self.request_parser._drain()
 
     def feed(self, direction, data, timestamp):
+        if self.websocket:
+            self.websocket_parsers[direction].feed(data, timestamp)
+            return
         if direction == "out":
             self.request_parser.feed(data, timestamp)
         else:
             self.response_parser.feed(data, timestamp)
 
     def close(self, timestamp):
+        if self.websocket:
+            for parser in self.websocket_parsers.values():
+                parser.close()
+                if self.websocket_entry is not None and parser.errors:
+                    self.websocket_entry.setdefault("_r0capture", {}).setdefault(
+                        "errors", []
+                    ).extend(parser.errors)
+            return
         self.request_parser.close(timestamp)
         self.response_parser.close(timestamp)
         while self.pending:
@@ -711,6 +956,12 @@ class _Http2Side:
         self.decoder = HpackDecoder()
         self.preface_checked = False
         self.continuation = None
+        self.hpack_failures = 0
+
+    def reset_decoder(self):
+        self.decoder = HpackDecoder()
+        self.continuation = None
+        self.hpack_failures += 1
 
 
 class _Http2Connection:
@@ -781,6 +1032,9 @@ class _Http2Connection:
         except Exception as error:
             transaction = self._transaction(stream_id, timestamp)
             transaction["errors"].append("HPACK decode failed: %s" % error)
+            # Decoder 可能在抛错前已经更新动态表。仅重置当前连接方向，避免一个
+            # 损坏 Header Block 持续污染后续 Stream 或其他连接。
+            side.reset_decoder()
             return
 
         pseudo = {name: value for name, value in headers if name.startswith(":")}
@@ -907,6 +1161,13 @@ class _Http2Connection:
 
     def _process_frame(self, direction, frame_type, flags, stream_id, payload, timestamp):
         side = self.sides[direction]
+        if side.continuation is not None and frame_type != self.FRAME_CONTINUATION:
+            state = side.continuation
+            transaction = self._transaction(state["target_stream"], timestamp)
+            transaction["errors"].append(
+                "HTTP/2 header block interrupted before CONTINUATION completed"
+            )
+            side.continuation = None
         if frame_type == self.FRAME_DATA:
             self._data(direction, stream_id, payload, flags, timestamp)
         elif frame_type == self.FRAME_HEADERS:
@@ -1072,7 +1333,7 @@ class _HarConnection:
 
 
 class HarRecorder:
-    """将捕获的 HTTP/1.x 和 HTTP/2 明文重组为 HAR 1.2 文件。"""
+    """将 HTTP/1.x、HTTP/2 与 WebSocket 明文重组为 HAR。"""
 
     def __init__(self, output_path):
         if HpackDecoder is None:
@@ -1087,7 +1348,9 @@ class HarRecorder:
         self.closed = False
 
     def _add_entry(self, transaction):
-        self.entries.append(_transaction_to_har(transaction))
+        entry = _transaction_to_har(transaction)
+        self.entries.append(entry)
+        return entry
 
     @staticmethod
     def _inline_redirect_responses(entries):
@@ -1284,7 +1547,7 @@ class HarRecorder:
     @staticmethod
     def _connection_metadata(payload):
         function = payload.get("function", "")
-        outgoing = function in ("SSL_write", "HTTP_send")
+        outgoing = function in WRITE_FUNCTIONS
         secure = function.startswith("SSL_")
         src_ip = _ipv4(payload.get("src_addr", 0))
         dst_ip = _ipv4(payload.get("dst_addr", 0))
@@ -1328,21 +1591,15 @@ class HarRecorder:
             self.connections[key] = connection
         connection.feed(direction, bytes(data), timestamp)
 
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        timestamp = time.time()
-        for connection in self.connections.values():
-            connection.close(timestamp)
-        for entry in self.entries:
+    def _write_entries(self, entries, checkpoint=False):
+        entries.sort(key=lambda entry: entry["startedDateTime"])
+        for entry in entries:
             metadata = entry.setdefault("_r0capture", {})
             process_id = str(metadata.get("processId") or "")
             process_name = self.process_names.get(process_id)
             if process_name:
                 metadata["processName"] = process_name
-        self.entries.sort(key=lambda entry: entry["startedDateTime"])
-        redirect_count = self._inline_redirect_responses(self.entries)
+        redirect_count = self._inline_redirect_responses(entries)
         local_now = datetime.datetime.now().astimezone()
         local_offset = local_now.strftime("%z")
         if len(local_offset) == 5:
@@ -1352,14 +1609,15 @@ class HarRecorder:
                 "version": "1.2",
                 "creator": {"name": "r0capture", "version": __version__},
                 "comment": (
-                    "HTTP plaintext reconstructed from Frida SSL/socket hooks; "
+                    "HTTP/WebSocket plaintext reconstructed from Frida SSL/socket hooks; "
                     "startedDateTime is rendered in the capture host timezone"
                 ),
                 "_r0capture": {
                     "timeZoneName": local_now.tzname() or "local",
                     "utcOffset": local_offset,
+                    "checkpoint": bool(checkpoint),
                 },
-                "entries": self.entries,
+                "entries": entries,
             }
         }
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1368,9 +1626,33 @@ class HarRecorder:
             json.dump(document, output, ensure_ascii=False, indent=2)
             output.write("\n")
         os.replace(str(temporary), str(self.output_path))
+        return redirect_count
+
+    def checkpoint(self):
+        if self.closed:
+            return
+        entries = copy.deepcopy(self.entries)
+        self._write_entries(entries, checkpoint=True)
+        logger.info("HAR checkpoint saved: {} ({} completed entries)", self.output_path, len(entries))
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        timestamp = time.time()
+        for connection in self.connections.values():
+            connection.close(timestamp)
+        redirect_count = self._write_entries(self.entries, checkpoint=False)
+        websocket_entries = sum(
+            1 for entry in self.entries if entry.get("_resourceType") == "websocket"
+        )
+        websocket_messages = sum(
+            len(entry.get("_webSocketMessages", [])) for entry in self.entries
+        )
         logger.info(
-            "HAR saved: {} ({} entries, {} redirects normalized with wire 3xx entries)",
-            self.output_path, len(self.entries), redirect_count
+            "HAR saved: {} ({} entries, {} redirects, {} WebSocket connections, {} messages)",
+            self.output_path, len(self.entries), redirect_count,
+            websocket_entries, websocket_messages,
         )
 
 
@@ -1502,6 +1784,11 @@ def _is_webview_renderer_process(process_info):
     )
 
 
+def _is_auxiliary_process(process_info):
+    name = str(getattr(process_info, "name", "") or "").lower()
+    return name.endswith((":safemode", ":crash", ":crash_handler", ":crashpad"))
+
+
 def _is_safe_package_child(process_info, package_name, main_pid=0, main_name=""):
     """选择目标包的工作进程，同时排除重复主进程和渲染进程。"""
     pid = int(getattr(process_info, "pid", 0) or 0)
@@ -1617,9 +1904,59 @@ def _spawn_target(device, process):
     return session, pid
 
 
+def _connect_frida_device(host=False, is_usb=False):
+    manager = None
+    if is_usb:
+        try:
+            return frida.get_usb_device(), manager
+        except Exception:
+            return frida.get_remote_device(), manager
+    if host:
+        manager = frida.get_device_manager()
+        return manager.add_remote_device(host), manager
+    return frida.get_local_device(), manager
+
+
+def list_target_processes(process, host=False, is_usb=False):
+    """仅预览主进程候选和子进程分类，不执行 attach。"""
+    device, _manager = _connect_frida_device(host, is_usb)
+    if isinstance(process, int):
+        process_info = device.get_process_by_pid(process)
+        rows = [(process_info.pid, process_info.name, "selected-pid")]
+    else:
+        application = _find_application(device, process)
+        package = application.identifier if application is not None else _resolve_application_identifier(
+            device, process
+        )
+        visible_name = str(getattr(application, "name", "") or process)
+        main = _find_running_main_process(device, package, visible_name)
+        main_pid = int(getattr(main, "pid", 0) or 0)
+        rows = []
+        for item in device.enumerate_processes(scope="full"):
+            if not _process_matches_application(item, package):
+                continue
+            pid = int(getattr(item, "pid", 0) or 0)
+            if pid == main_pid:
+                role = "main"
+            elif _is_webview_renderer_process(item):
+                role = "skip-renderer"
+            elif _is_auxiliary_process(item):
+                role = "skip-auxiliary"
+            elif _is_safe_package_child(item, package, main_pid, getattr(main, "name", "")):
+                role = "child"
+            else:
+                role = "skip"
+            rows.append((pid, str(getattr(item, "name", "") or pid), role))
+    print("PID\tROLE\tPROCESS")
+    for pid, name, role in sorted(rows):
+        print("{}\t{}\t{}".format(pid, role, name))
+    return rows
+
+
 def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             ssllib="", isSpawn=False, wait=0, har=None, java_hooks=True,
-            main_only=False, multi_process=True, native_metadata=True):
+            main_only=False, multi_process=True, native_metadata=True,
+            har_checkpoint=10.0, ssl_api="classic"):
     """采集进程的 SSL 明文流量并输出到控制台、PCAP 或 HAR。
 
     参数：
@@ -1632,6 +1969,8 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
       main_only：是否只注入选定主进程并跳过子进程扫描。
       multi_process：Attach 模式下是否扫描并注入目标包的子进程，默认开启。
       native_metadata：是否查询 SSL/Socket 端点和会话元数据，默认开启。
+      har_checkpoint：HAR 原子检查点间隔秒数，设为 0 可禁用。
+      ssl_api：Native SSL 接口模式，classic 或 ex。
     """
 
     # 默认使用完整采集配置。主机侧抓包工作线程负责 HAR/PCAP 解析和磁盘写入，
@@ -1661,7 +2000,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                                             random.randint(0, 0xFFFFFFFF))
         client_sent, server_sent = ssl_sessions[ssl_session_id]
 
-        if function in ("SSL_read", "HTTP_recv"):
+        if function in READ_FUNCTIONS:
             seq, ack = (server_sent, client_sent)
         else:
             seq, ack = (client_sent, server_sent)
@@ -1695,7 +2034,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             pcap_file.write(struct.pack(writes[0], writes[1]))
         pcap_file.write(data)
 
-        if function in ("SSL_read", "HTTP_recv"):
+        if function in READ_FUNCTIONS:
             server_sent += len(data)
         else:
             client_sent += len(data)
@@ -1707,6 +2046,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
     capture_worker_thread = None
     capture_stats_lock = threading.Lock()
     capture_stats = {}
+    agent_capture_stats = {}
     capture_total_records = 0
     capture_total_bytes = 0
     capture_last_report_records = 0
@@ -1763,6 +2103,15 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             "Capture progress: {} fragments, {:.2f} MiB; sources: {}",
             total_records, total_bytes / (1024.0 * 1024.0), sources,
         )
+        if force:
+            with capture_stats_lock:
+                detached = copy.deepcopy(session_detach_stats)
+                agent_stats = copy.deepcopy(agent_capture_stats)
+            logger.info(
+                "Session reliability: detached={} crashes={} reasons={}",
+                detached["total"], detached["crashes"], detached["reasons"],
+            )
+            logger.info("Agent reliability: {}", agent_stats)
 
     def process_capture(item):
         captured_at, payload, captured_data = item
@@ -1844,17 +2193,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                 continue
             capture_queue.put((captured_at, payload_record, captured_data))
 
-    if isUsb:
-        try:
-            device = frida.get_usb_device()
-        except:
-            device = frida.get_remote_device()
-    else:
-        if host:
-            manager = frida.get_device_manager()
-            device = manager.add_remote_device(host)
-        else:
-            device = frida.get_local_device()
+    device, manager = _connect_frida_device(host, isUsb)
 
     application_package = None
     main_process_info = None
@@ -2008,6 +2347,7 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
     child_attach_lock = threading.Lock()
     child_attach_threads = set()
     child_attach_threads_lock = threading.Lock()
+    session_detach_stats = {"total": 0, "crashes": 0, "reasons": {}}
 
     def load_hooks(target_session, target_pid, label):
         script_source = _FRIDA_SCRIPT.replace(
@@ -2026,6 +2366,10 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
             '"__R0CAPTURE_COLLECT_NATIVE_METADATA__"',
             json.dumps(bool(native_metadata)),
         )
+        script_source = script_source.replace(
+            '"__R0CAPTURE_SSL_API__"',
+            json.dumps(str(ssl_api)),
+        )
         # 在脚本首次解析函数前设置库名。脚本加载后再调用 setssllib() 会安装第二组拦截器，
         # 导致每个捕获字节重复上报。
         script_source = script_source.replace(
@@ -2036,7 +2380,28 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
         def target_on_message(message, data):
             on_message(message, data, target_pid, label)
 
+        def target_on_detached(reason, crash=None):
+            reason_text = str(reason or "unknown")
+            with sessions_lock:
+                current = sessions.get(target_pid)
+                if current is not None and current[0] is target_session:
+                    sessions.pop(target_pid, None)
+                pending_pids.discard(target_pid)
+            with capture_stats_lock:
+                session_detach_stats["total"] += 1
+                session_detach_stats["reasons"][reason_text] = (
+                    session_detach_stats["reasons"].get(reason_text, 0) + 1
+                )
+                if crash is not None:
+                    session_detach_stats["crashes"] += 1
+            log = logger.debug if closing else logger.warning
+            log(
+                "Frida session detached: pid={} process={} reason={} crash={}",
+                target_pid, label, reason_text, crash,
+            )
+
         script.on("message", target_on_message)
+        target_session.on("detached", target_on_detached)
         script.load()
         with sessions_lock:
             sessions[target_pid] = (target_session, script, label)
@@ -2273,13 +2638,17 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                     break
 
         def flush_one(_pid, _target_session, target_script):
+            stats = None
             try:
-                target_script.exports_sync.flushcapture()
+                stats = target_script.exports_sync.flushcapture()
             except Exception:
                 try:
-                    target_script.exports.flushcapture()
+                    stats = target_script.exports.flushcapture()
                 except Exception:
                     pass
+            if isinstance(stats, dict):
+                with capture_stats_lock:
+                    agent_capture_stats[str(_pid)] = stats
 
         # 32 MiB native ring 加上主机侧待处理消息，在高负载抓包后可能确实超过旧的 750 ms 截止时间。
         # 分离前给 Agent 足够时间发布最后一批数据。
@@ -2400,11 +2769,19 @@ def ssl_log(process, pcap=None, host=False, verbose=False, isUsb=False,
                              name="r0capture-stdin-watcher",
                              daemon=True).start()
         next_progress_at = time.monotonic() + 10.0
+        next_checkpoint_at = (
+            time.monotonic() + float(har_checkpoint)
+            if har_recorder and har_checkpoint and har_checkpoint > 0 else None
+        )
         while not stop_event.wait(0.25):
             now = time.monotonic()
             if now >= next_progress_at:
                 log_capture_progress()
                 next_progress_at = now + 10.0
+            if next_checkpoint_at is not None and now >= next_checkpoint_at:
+                with capture_lock:
+                    har_recorder.checkpoint()
+                next_checkpoint_at = now + float(har_checkpoint)
     finally:
         stop_event.set()
         close_logging()
@@ -2428,21 +2805,31 @@ if __name__ == "__main__":
 
     parser = ArgParser(
         add_help=False,
-        description="采集 Android 进程的 SSL 明文，并输出为 PCAP 或 HAR 1.2。",
+        description="采集 Android 进程的 SSL 明文，并输出为 PCAP 或 HTTP/WebSocket HAR。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=r"""
 示例：
-    %(prog)s -U -f -pcap ssl.pcap -har ssl.har com.example.app
-    %(prog)s -U -pcap capture.pcap -har capture.har com.example.app
-    %(prog)s -H 192.168.1.10:886 -pcap capture.pcap com.example.app
-    %(prog)s -U -f -verbose -pcap log.pcap com.example.app
+    %(prog)s -U -f com.example.app
+    %(prog)s -H 192.168.1.10:886 com.example.app
+    %(prog)s --output-dir D:\captures -U com.example.app
+    %(prog)s --no-pcap -U -f -verbose com.example.app
 """)
 
     args = parser.add_argument_group("参数")
-    args.add_argument("-pcap", '-p', metavar="<路径>", required=False,
-                      help="PCAP 输出文件路径")
-    args.add_argument("-har", "--har", metavar="<路径>", required=False,
-                      help="HAR 1.2 输出文件路径（支持 HTTP/1.x 和 HTTP/2）")
+    args.add_argument("--output-dir", metavar="<目录>",
+                      help="默认输出根目录（默认：脚本目录/output）")
+    pcap_group = args.add_mutually_exclusive_group()
+    pcap_group.add_argument("-pcap", '-p', metavar="<路径>", required=False,
+                            help="自定义 PCAP 输出文件路径")
+    pcap_group.add_argument("--no-pcap", action="store_true", default=False,
+                            help="不生成 PCAP；默认会生成并分类保存")
+    har_group = args.add_mutually_exclusive_group()
+    har_group.add_argument("-har", "--har", metavar="<路径>", required=False,
+                           help="自定义 HAR 输出路径")
+    har_group.add_argument("--no-har", action="store_true", default=False,
+                           help="不生成 HAR；默认会生成并分类保存")
+    args.add_argument("--har-checkpoint", type=float, default=10.0, metavar="<秒>",
+                      help="HAR 原子检查点间隔，0 表示禁用（默认 10 秒）")
     args.add_argument("-host", '-H', metavar="<主机:端口>", required=False,
                       help="连接 HOST 上的远程 frida-server")
     args.add_argument("-verbose", "-v", required=False, action="store_const", default=False,
@@ -2465,6 +2852,10 @@ if __name__ == "__main__":
                       help="需要采集 SSL 调用的进程：包名、应用名或 PID")
     args.add_argument("-ssl", default="", metavar="<库匹配>",
                       help="需要 Hook 的 SSL 库匹配模式")
+    args.add_argument("--ssl-api", choices=("classic", "ex"), default="classic",
+                      help="Native SSL API：classic=SSL_read/write，ex=SSL_read_ex/write_ex")
+    args.add_argument("--list-targets", action="store_true", default=False,
+                      help="仅列出主进程、子进程和跳过项，不执行注入")
     args.add_argument("--isUsb", "-U", default=False, action="store_true",
                       help="连接 USB 设备")
     args.add_argument("--isSpawn", "-f", default=False, action="store_true",
@@ -2473,12 +2864,33 @@ if __name__ == "__main__":
                       help="开始处理前等待的秒数")
 
     parsed = parser.parse_args()
-    logger.add(f"{parsed.process.replace('.','_')}-{int(time.time())}.log", rotation="500MB", encoding="utf-8", enqueue=True, retention="10 days")
-
-    ssl_log(
-        int(parsed.process) if parsed.process.isdigit() else parsed.process,
+    selected_process = int(parsed.process) if parsed.process.isdigit() else parsed.process
+    if parsed.list_targets:
+        list_target_processes(
+            selected_process, host=parsed.host, is_usb=parsed.isUsb,
+        )
+        raise SystemExit(0)
+    output_paths = build_output_paths(
+        parsed.process,
+        output_dir=parsed.output_dir,
         pcap=parsed.pcap,
         har=parsed.har,
+        enable_pcap=not parsed.no_pcap,
+        enable_har=not parsed.no_har,
+    )
+    logger.add(
+        str(output_paths["log"]), rotation="500MB", encoding="utf-8",
+        enqueue=True, retention="10 days",
+    )
+    logger.info(
+        "Output paths: log={} pcap={} har={}",
+        output_paths["log"], output_paths["pcap"], output_paths["har"],
+    )
+
+    ssl_log(
+        selected_process,
+        pcap=str(output_paths["pcap"]) if output_paths["pcap"] else None,
+        har=str(output_paths["har"]) if output_paths["har"] else None,
         host=parsed.host,
         verbose=parsed.verbose,
         isUsb=parsed.isUsb,
@@ -2489,4 +2901,6 @@ if __name__ == "__main__":
         main_only=parsed.main_only,
         multi_process=parsed.multi_process,
         native_metadata=parsed.native_metadata,
+        har_checkpoint=parsed.har_checkpoint,
+        ssl_api=parsed.ssl_api,
     )
